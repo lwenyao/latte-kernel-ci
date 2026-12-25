@@ -1,0 +1,52 @@
+name: build-latte-66
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libssl-dev bc flex bison libelf-dev clang lld llvm sbsigntool curl ccache
+      - name: Clone kernel source
+        run: git clone --depth 1 -b hm/crimson https://github.com/xiaomi-latte-dev/android-x86-kernel-latte.git kernel
+      - name: Prepare MOK keys
+        run: |
+          curl -fsSL -o MOK.key https://raw.githubusercontent.com/xiaomi-latte-dev/xiaomi-latte-flash_tools/blissos14/tools/device_files/MOK.key
+          curl -fsSL -o MOK.crt https://raw.githubusercontent.com/xiaomi-latte-dev/xiaomi-latte-flash_tools/blissos14/tools/device_files/MOK.crt
+          ls -l MOK.key MOK.crt
+          sudo mkdir -p /persist/keys
+          sudo cp MOK.key /persist/keys/MOK.priv
+          sudo cp MOK.crt /persist/keys/MOK.cer
+      - name: Prepare kernel sources
+        run: |
+          cd kernel
+          sed -i 's|NTHREADS=$(($(nproc)\*4))|NTHREADS=8|' prepare_kernels.sh
+          ./prepare_kernels.sh all 6.6
+      - name: Build kernel
+        run: |
+          cd kernel
+          sed -i 's|NTHREADS=$(($(nproc)\*4))|NTHREADS=8|' build_kernels.sh
+          ./build_kernels.sh 6.6
+      - name: Package kernel
+        run: |
+          cd kernel
+          sed -i 's|NTHREADS=$(($(nproc)\*4))|NTHREADS=8|' package_kernels.sh
+          ./package_kernels.sh 6.6
+          ls -lh out/
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd kernel
+          mkdir -p rel
+          for f in out/*.tar.gz; do b=$(basename "$f" .tar.gz); cp "$f" "rel/${b}-zenith.tar.gz"; done
+          ls -lh rel/
+          gh release delete k66 -y 2>/dev/null || true
+          gh release create k66 --title "kernel 6.6 latte" --notes "6.6.102-crimson-zanmod, MOK signed" rel/*.tar.gz
