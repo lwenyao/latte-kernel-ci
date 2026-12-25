@@ -8,45 +8,66 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
-      - name: Install deps
+      - name: deps
         run: |
+          set -x
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential libssl-dev bc flex bison libelf-dev clang lld llvm sbsigntool curl ccache
-      - name: Clone kernel source
-        run: git clone --depth 1 -b hm/crimson https://github.com/xiaomi-latte-dev/android-x86-kernel-latte.git kernel
-      - name: Prepare MOK keys
+          sudo apt-get install -y -qq build-essential libssl-dev bc flex bison libelf-dev clang lld llvm sbsigntool curl
+      - name: clone kernel
         run: |
+          set -x
+          git clone --depth 1 -b hm/crimson https://github.com/xiaomi-latte-dev/android-x86-kernel-latte.git src
+          ls src
+          ls src/kernel-patches/6.6/
+      - name: apply patches
+        run: |
+          set -ex
+          cd src
+          for p in kernel-patches/6.6/*.tar.gz; do
+            if [ -f "$p" ]; then echo "tar $p"; tar -xzf "$p" -C .; fi
+          done
+          for p in kernel-patches/6.6/*.patch; do
+            if [ -f "$p" ]; then echo "patch $p"; patch -p1 --no-backup-if-mismatch -N < "$p"; fi
+          done
+          echo PATCH_DONE
+      - name: configure
+        run: |
+          set -ex
+          cd src
+          cp kernel-patches/6.6_defconfig arch/x86/configs/latte_defconfig
+          make O=out LLVM=1 latte_defconfig 2>&1 | tail -6
+      - name: build kernel
+        run: |
+          set -o pipefail
+          cd src
+          make -j4 O=out LLVM=1 CFLAGS_KERNEL='-std=gnu11' 2>&1 | tee /tmp/build.log | tail -15
+          echo BUILD_OK
+      - name: sign and package
+        run: |
+          set -ex
+          cd src
           curl -fsSL -o MOK.key https://raw.githubusercontent.com/xiaomi-latte-dev/xiaomi-latte-flash_tools/blissos14/tools/device_files/MOK.key
           curl -fsSL -o MOK.crt https://raw.githubusercontent.com/xiaomi-latte-dev/xiaomi-latte-flash_tools/blissos14/tools/device_files/MOK.crt
-          ls -l MOK.key MOK.crt
-          sudo mkdir -p /persist/keys
-          sudo cp MOK.key /persist/keys/MOK.priv
-          sudo cp MOK.crt /persist/keys/MOK.cer
-      - name: Prepare kernel sources
-        run: |
-          cd kernel
-          sed -i 's|NTHREADS=$(($(nproc)\*4))|NTHREADS=8|' prepare_kernels.sh
-          ./prepare_kernels.sh all 6.6
-      - name: Build kernel
-        run: |
-          cd kernel
-          sed -i 's|NTHREADS=$(($(nproc)\*4))|NTHREADS=8|' build_kernels.sh
-          ./build_kernels.sh 6.6
-      - name: Package kernel
-        run: |
-          cd kernel
-          sed -i 's|NTHREADS=$(($(nproc)\*4))|NTHREADS=8|' package_kernels.sh
-          ./package_kernels.sh 6.6
-          ls -lh out/
-      - name: Publish release
+          KVER=$(make O=out -s kernelrelease)
+          echo "KVER=$KVER"
+          sbsign --key MOK.key --cert MOK.crt --output vmlinuz-signed out/arch/x86/boot/bzImage
+          mkdir -p stage
+          cp vmlinuz-signed "stage/vmlinuz-$KVER"
+          make -j4 O=out INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH=$PWD/stage modules_install 2>&1 | tail -3
+          tar -C stage -czf "kernel-$KVER-zenith.tar.gz" .
+          ls -lh kernel-*.tar.gz
+      - name: publish release
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd kernel
-          mkdir -p rel
-          for f in out/*.tar.gz; do b=$(basename "$f" .tar.gz); cp "$f" "rel/${b}-zenith.tar.gz"; done
-          ls -lh rel/
+          set -x
+          tail -c 80000 /tmp/build.log > build-tail.log 2>/dev/null || echo "no build log" > build-tail.log
           gh release delete k66 -y 2>/dev/null || true
-          gh release create k66 --title "kernel 6.6 latte" --notes "6.6.102-crimson-zanmod, MOK signed" rel/*.tar.gz
+          if ls src/kernel-*-zenith.tar.gz >/dev/null 2>&1; then
+            gh release create k66 -t "kernel 6.6 latte" -n "signed zenith 6.6" src/kernel-*-zenith.tar.gz build-tail.log
+          else
+            gh release create k66 -t "kernel 6.6 latte FAILED" -n "build failed, see log" build-tail.log
+          fi
